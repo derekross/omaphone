@@ -1,187 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The four tabs: Favorites, Recents, Contacts and Keypad.
 
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gtk::subclass::prelude::*;
-use gtk::{gdk, gio, glib, graphene, gsk, pango};
+use gtk::glib;
 use gtk4 as gtk;
 use libadwaita as adw;
 use omatel_contacts::{number, Contact};
 
 use crate::app::{build_dialpad, Ui};
 use crate::util;
-
-const AVATAR_SIZE: i32 = 40;
-const AVATAR_COLOR_COUNT: usize = 14;
-const AVATAR_PALETTE: [(f32, f32, f32); AVATAR_COLOR_COUNT] = [
-    (
-        0x35 as f32 / 255.0,
-        0x84 as f32 / 255.0,
-        0xe4 as f32 / 255.0,
-    ),
-    (
-        0x2e as f32 / 255.0,
-        0xc2 as f32 / 255.0,
-        0x7e as f32 / 255.0,
-    ),
-    (
-        0xe5 as f32 / 255.0,
-        0xa5 as f32 / 255.0,
-        0x0a as f32 / 255.0,
-    ),
-    (
-        0xff as f32 / 255.0,
-        0x78 as f32 / 255.0,
-        0x00 as f32 / 255.0,
-    ),
-    (
-        0xe0 as f32 / 255.0,
-        0x1b as f32 / 255.0,
-        0x24 as f32 / 255.0,
-    ),
-    (
-        0x91 as f32 / 255.0,
-        0x41 as f32 / 255.0,
-        0xac as f32 / 255.0,
-    ),
-    (
-        0x63 as f32 / 255.0,
-        0x45 as f32 / 255.0,
-        0x2c as f32 / 255.0,
-    ),
-    (
-        0x1c as f32 / 255.0,
-        0x71 as f32 / 255.0,
-        0xd8 as f32 / 255.0,
-    ),
-    (
-        0x26 as f32 / 255.0,
-        0xa2 as f32 / 255.0,
-        0x69 as f32 / 255.0,
-    ),
-    (
-        0xc6 as f32 / 255.0,
-        0x46 as f32 / 255.0,
-        0x00 as f32 / 255.0,
-    ),
-    (
-        0xa5 as f32 / 255.0,
-        0x1d as f32 / 255.0,
-        0x2d as f32 / 255.0,
-    ),
-    (
-        0x81 as f32 / 255.0,
-        0x3d as f32 / 255.0,
-        0x9c as f32 / 255.0,
-    ),
-    (
-        0x86 as f32 / 255.0,
-        0x5e as f32 / 255.0,
-        0x3c as f32 / 255.0,
-    ),
-    (
-        0x21 as f32 / 255.0,
-        0x90 as f32 / 255.0,
-        0xa4 as f32 / 255.0,
-    ),
-];
-
-mod avatar_imp {
-    use super::*;
-
-    #[derive(Default)]
-    pub struct InitialsAvatar {
-        pub initials: RefCell<String>,
-        pub color_idx: Cell<u8>,
-        pub layout: RefCell<Option<pango::Layout>>,
-        pub text_size: Cell<(i32, i32)>,
-    }
-
-    #[glib::object_subclass]
-    impl ObjectSubclass for InitialsAvatar {
-        const NAME: &'static str = "OmaphoneInitialsAvatar";
-        type Type = super::InitialsAvatar;
-        type ParentType = gtk::Widget;
-    }
-
-    impl ObjectImpl for InitialsAvatar {}
-
-    impl WidgetImpl for InitialsAvatar {
-        fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
-            (AVATAR_SIZE, AVATAR_SIZE, -1, -1)
-        }
-
-        fn snapshot(&self, snapshot: &gtk::Snapshot) {
-            let size = AVATAR_SIZE as f32;
-            let bounds = graphene::Rect::new(0.0, 0.0, size, size);
-            let rounded = gsk::RoundedRect::from_rect(bounds, size * 0.5);
-            let (r, g, b) = AVATAR_PALETTE[usize::from(self.color_idx.get()) % AVATAR_COLOR_COUNT];
-            snapshot.push_rounded_clip(&rounded);
-            snapshot.append_color(&gdk::RGBA::new(r, g, b, 1.0), &bounds);
-            snapshot.pop();
-
-            let mut slot = self.layout.borrow_mut();
-            let layout = slot.get_or_insert_with(|| {
-                let l = self
-                    .obj()
-                    .create_pango_layout(Some(&self.initials.borrow()));
-                let mut desc = pango::FontDescription::new();
-                desc.set_weight(pango::Weight::Bold);
-                desc.set_absolute_size(15.0 * f64::from(pango::SCALE));
-                l.set_font_description(Some(&desc));
-                self.text_size.set(l.pixel_size());
-                l
-            });
-            let (tw, th) = self.text_size.get();
-            let x = (size - tw as f32) * 0.5;
-            let y = (size - th as f32) * 0.5;
-            snapshot.save();
-            snapshot.translate(&graphene::Point::new(x, y));
-            snapshot.append_layout(layout, &gdk::RGBA::WHITE);
-            snapshot.restore();
-        }
-    }
-}
-
-glib::wrapper! {
-    pub struct InitialsAvatar(ObjectSubclass<avatar_imp::InitialsAvatar>)
-        @extends gtk::Widget,
-        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
-}
-
-impl InitialsAvatar {
-    pub fn new() -> Self {
-        let obj: Self = glib::Object::new();
-        obj.set_valign(gtk::Align::Center);
-        obj.set_halign(gtk::Align::Center);
-        obj.set_can_target(false);
-        obj
-    }
-
-    pub fn set_initials_and_color(&self, initials: &str, color_idx: u8) {
-        let imp = self.imp();
-        let mut dirty = false;
-        if *imp.initials.borrow() != initials {
-            *imp.initials.borrow_mut() = initials.to_owned();
-            if let Some(layout) = imp.layout.borrow().as_ref() {
-                layout.set_text(initials);
-                imp.text_size.set(layout.pixel_size());
-            }
-            dirty = true;
-        }
-        if imp.color_idx.get() != color_idx {
-            imp.color_idx.set(color_idx);
-            dirty = true;
-        }
-        if dirty {
-            self.queue_draw();
-        }
-    }
-}
+use crate::vlist::{ThemeProbes, VirtualRow, AVATAR_COLOR_COUNT};
 
 /// Compute 1-2 uppercase initials matching AdwAvatar's display style without
 /// invoking Pango or GTK CSS re-matching on every recycled list row.
@@ -219,42 +49,15 @@ pub fn avatar_color_index(name: &str) -> u8 {
     (hash as usize % AVATAR_COLOR_COUNT) as u8
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ContactListItem {
-    Contact {
-        uid: String,
-        name: String,
-        initials: String,
-        color_idx: u8,
-        subtitle: Option<String>,
-        starred: bool,
-        header: Option<char>,
-        first_in_list: bool,
-        last_in_list: bool,
-    },
-    ImportFooter,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecentsListItem {
-    pub raw_number: String,
-    pub title: String,
-    pub subtitle: String,
-    pub icon: &'static str,
-    pub warn: bool,
-    pub first_in_list: bool,
-    pub last_in_list: bool,
-}
-
-/// Build the virtualized model items and parallel UID list for the Contacts tab.
+/// Build the virtualized model rows and parallel UID list for the Contacts tab.
 pub fn build_contact_items(
     contacts: &[&Contact],
     query: &str,
     region: &str,
-) -> (Vec<ContactListItem>, Vec<String>) {
+) -> (Vec<VirtualRow>, Vec<String>) {
     let show_headers = query.is_empty();
     let total = contacts.len();
-    let mut items = Vec::with_capacity(total + usize::from(show_headers && total > 0));
+    let mut items = Vec::with_capacity(total + 32);
     let mut uids = Vec::with_capacity(total);
     let mut last_letter: Option<char> = None;
 
@@ -265,402 +68,56 @@ pub fn build_contact_items(
             .next()
             .map(|ch| ch.to_uppercase().next().unwrap_or(ch))
             .unwrap_or('#');
-        let header = if show_headers && last_letter != Some(letter) {
+        let added_header = if show_headers && last_letter != Some(letter) {
             last_letter = Some(letter);
-            Some(letter)
+            items.push(VirtualRow::Header {
+                letter: letter.to_string(),
+                first_in_list: items.is_empty(),
+            });
+            true
         } else {
-            None
+            false
         };
         let initials = contact_initials(&name);
         let color_idx = avatar_color_index(&name);
         let subtitle = c.phones.first().map(|p| number::display(&p.number, region));
         uids.push(c.uid.clone());
-        items.push(ContactListItem::Contact {
+        items.push(VirtualRow::Contact {
             uid: c.uid.clone(),
             name,
             initials,
             color_idx,
             subtitle,
             starred: c.starred(),
-            header,
-            first_in_list: idx == 0,
+            first_in_list: idx == 0 && !added_header,
             last_in_list: idx + 1 == total,
         });
     }
 
     if show_headers && total > 0 {
-        items.push(ContactListItem::ImportFooter);
+        items.push(VirtualRow::ImportFooter);
     }
 
     (items, uids)
 }
 
-struct ContactRowWidgets {
-    header_box: gtk::Box,
-    header_label: gtk::Label,
-    card_row: gtk::Box,
-    avatar: InitialsAvatar,
-    title: gtk::Label,
-    subtitle: gtk::Label,
-    star: gtk::Image,
-    import_button: gtk::Button,
-}
-
-impl ContactRowWidgets {
-    fn from_root(root: &gtk::Widget) -> Option<Self> {
-        let header_box = root.first_child()?.downcast::<gtk::Box>().ok()?;
-        let header_label = header_box.first_child()?.downcast::<gtk::Label>().ok()?;
-        let card_row = header_box.next_sibling()?.downcast::<gtk::Box>().ok()?;
-        let avatar = card_row.first_child()?.downcast::<InitialsAvatar>().ok()?;
-        let text_box = avatar.next_sibling()?.downcast::<gtk::Box>().ok()?;
-        let title = text_box.first_child()?.downcast::<gtk::Label>().ok()?;
-        let subtitle = title.next_sibling()?.downcast::<gtk::Label>().ok()?;
-        let star = text_box.next_sibling()?.downcast::<gtk::Image>().ok()?;
-        let import_button = card_row.next_sibling()?.downcast::<gtk::Button>().ok()?;
-        Some(Self {
-            header_box,
-            header_label,
-            card_row,
-            avatar,
-            title,
-            subtitle,
-            star,
-            import_button,
-        })
+fn attach_theme_probes(container: &gtk::Box) -> ThemeProbes {
+    let card_bg = gtk::Box::builder()
+        .css_classes(["vlist-card-bg-probe"])
+        .can_target(false)
+        .focusable(false)
+        .build();
+    let missed_fg = gtk::Box::builder()
+        .css_classes(["missed"])
+        .can_target(false)
+        .focusable(false)
+        .build();
+    container.append(&card_bg);
+    container.append(&missed_fg);
+    ThemeProbes {
+        card_bg: card_bg.upcast(),
+        missed_fg: missed_fg.upcast(),
     }
-}
-
-struct RecentsRowWidgets {
-    card_row: gtk::Box,
-    icon: gtk::Image,
-    title: gtk::Label,
-    subtitle: gtk::Label,
-}
-
-impl RecentsRowWidgets {
-    fn from_root(root: &gtk::Widget) -> Option<Self> {
-        let card_row = root.downcast_ref::<gtk::Box>()?.clone();
-        let icon = card_row.first_child()?.downcast::<gtk::Image>().ok()?;
-        let text_box = icon.next_sibling()?.downcast::<gtk::Box>().ok()?;
-        let title = text_box.first_child()?.downcast::<gtk::Label>().ok()?;
-        let subtitle = title.next_sibling()?.downcast::<gtk::Label>().ok()?;
-        Some(Self {
-            card_row,
-            icon,
-            title,
-            subtitle,
-        })
-    }
-}
-
-fn set_css_class(widget: &impl IsA<gtk::Widget>, class: &str, active: bool) {
-    if active != widget.has_css_class(class) {
-        if active {
-            widget.add_css_class(class);
-        } else {
-            widget.remove_css_class(class);
-        }
-    }
-}
-
-fn set_visible_if_changed(widget: &impl IsA<gtk::Widget>, visible: bool) {
-    if widget.is_visible() != visible {
-        widget.set_visible(visible);
-    }
-}
-
-/// Build the virtualized Contacts `gtk::ListView` backed by `store`.
-/// Kept as the direct child of `gtk::ScrolledWindow` so GTK only allocates
-/// widgets for the rows visible in the viewport.
-pub fn build_contacts_list_view(store: &gio::ListStore) -> gtk::ListView {
-    // spelling: kept (GTK4 API name)
-    let factory = gtk::SignalListItemFactory::new(); // spelling: kept
-
-    factory.connect_setup(|_, obj| {
-        let Some(list_item) = obj.downcast_ref::<gtk::ListItem>() else {
-            return;
-        };
-
-        let header_label = gtk::Label::builder()
-            .xalign(0.0)
-            .margin_start(12)
-            .margin_top(6)
-            .margin_bottom(6)
-            .can_target(false)
-            .css_classes(["heading", "dim-label"])
-            .build();
-        let header_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .can_target(false)
-            .css_classes(["contact-header-row"])
-            .build();
-        header_box.append(&header_label);
-
-        let avatar_w = InitialsAvatar::new();
-        let title = gtk::Label::builder()
-            .xalign(0.0)
-            .single_line_mode(true)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .can_target(false)
-            .css_classes(["title"])
-            .build();
-        let subtitle = gtk::Label::builder()
-            .xalign(0.0)
-            .single_line_mode(true)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .can_target(false)
-            .css_classes(["subtitle", "dim-label", "caption"])
-            .build();
-        let text_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(2)
-            .valign(gtk::Align::Center)
-            .hexpand(true)
-            .can_target(false)
-            .build();
-        text_box.append(&title);
-        text_box.append(&subtitle);
-
-        let star = gtk::Image::builder()
-            .icon_name("starred-symbolic")
-            .valign(gtk::Align::Center)
-            .can_target(false)
-            .build();
-
-        let card_row = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(12)
-            .can_target(false)
-            .css_classes(["contact-card-row"])
-            .build();
-        card_row.append(&avatar_w);
-        card_row.append(&text_box);
-        card_row.append(&star);
-
-        let import_button = gtk::Button::builder()
-            .label("Import contacts…")
-            .css_classes(["pill"])
-            .halign(gtk::Align::Center)
-            .margin_top(18)
-            .margin_bottom(6)
-            .action_name("app.import-vcf")
-            .build();
-
-        let col = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(0)
-            .margin_start(12)
-            .margin_end(12)
-            .build();
-        col.append(&header_box);
-        col.append(&card_row);
-        col.append(&import_button);
-
-        list_item.set_child(Some(&col));
-    });
-
-    factory.connect_bind(|_, obj| {
-        let Some(list_item) = obj.downcast_ref::<gtk::ListItem>() else {
-            return;
-        };
-        let Some(item_obj) = list_item
-            .item()
-            .and_then(|o| o.downcast::<glib::BoxedAnyObject>().ok())
-        else {
-            return;
-        };
-        let Some(w) = list_item
-            .child()
-            .and_then(|c| ContactRowWidgets::from_root(&c))
-        else {
-            return;
-        };
-
-        let entry = item_obj.borrow::<ContactListItem>();
-        match &*entry {
-            ContactListItem::Contact {
-                name,
-                initials,
-                color_idx,
-                subtitle,
-                starred,
-                header,
-                first_in_list,
-                last_in_list,
-                ..
-            } => {
-                list_item.set_activatable(true);
-                list_item.set_focusable(true);
-                set_visible_if_changed(&w.import_button, false);
-                set_visible_if_changed(&w.card_row, true);
-
-                if let Some(letter) = header {
-                    let mut buf = [0u8; 4];
-                    w.header_label.set_text(letter.encode_utf8(&mut buf));
-                    set_visible_if_changed(&w.header_box, true);
-                } else {
-                    set_visible_if_changed(&w.header_box, false);
-                }
-
-                set_css_class(&w.header_box, "first", *first_in_list && header.is_some());
-                set_css_class(&w.card_row, "first", *first_in_list && header.is_none());
-                set_css_class(&w.card_row, "last", *last_in_list);
-
-                w.avatar.set_initials_and_color(initials, *color_idx);
-                w.title.set_text(name);
-                if let Some(sub) = subtitle {
-                    w.subtitle.set_text(sub);
-                    set_visible_if_changed(&w.subtitle, true);
-                } else {
-                    if !w.subtitle.text().is_empty() {
-                        w.subtitle.set_text("");
-                    }
-                    set_visible_if_changed(&w.subtitle, false);
-                }
-                set_visible_if_changed(&w.star, *starred);
-            }
-            ContactListItem::ImportFooter => {
-                list_item.set_activatable(false);
-                list_item.set_focusable(false);
-                set_visible_if_changed(&w.header_box, false);
-                set_visible_if_changed(&w.card_row, false);
-                set_visible_if_changed(&w.import_button, true);
-            }
-        }
-    });
-
-    let selection = gtk::NoSelection::new(Some(store.clone()));
-    gtk::ListView::builder()
-        .model(&selection)
-        .factory(&factory)
-        .single_click_activate(true)
-        .css_classes(["contacts-listview"])
-        .build()
-}
-
-fn wire_recents_list_view(ui: &Rc<Ui>) {
-    // spelling: kept (GTK4 API name)
-    let factory = gtk::SignalListItemFactory::new(); // spelling: kept
-    let bound_numbers: Rc<RefCell<HashMap<usize, Rc<RefCell<String>>>>> =
-        Rc::new(RefCell::new(HashMap::new()));
-
-    let ui_setup = ui.clone();
-    let numbers_setup = bound_numbers.clone();
-    factory.connect_setup(move |_, obj| {
-        let Some(list_item) = obj.downcast_ref::<gtk::ListItem>() else {
-            return;
-        };
-
-        let icon = gtk::Image::builder()
-            .valign(gtk::Align::Center)
-            .can_target(false)
-            .build();
-        let title = gtk::Label::builder()
-            .xalign(0.0)
-            .single_line_mode(true)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .can_target(false)
-            .css_classes(["title"])
-            .build();
-        let subtitle = gtk::Label::builder()
-            .xalign(0.0)
-            .single_line_mode(true)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .can_target(false)
-            .css_classes(["subtitle", "dim-label", "caption"])
-            .build();
-        let text_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(2)
-            .valign(gtk::Align::Center)
-            .hexpand(true)
-            .can_target(false)
-            .build();
-        text_box.append(&title);
-        text_box.append(&subtitle);
-
-        let call_button = icon_button("call-start-symbolic", "Call back");
-        let bound_number = Rc::new(RefCell::new(String::new()));
-        let ui_dial = ui_setup.clone();
-        let num_click = bound_number.clone();
-        call_button.connect_clicked(move |_| {
-            let n = num_click.borrow().clone();
-            if !n.is_empty() {
-                ui_dial.dial(&n);
-            }
-        });
-        numbers_setup
-            .borrow_mut()
-            .insert(list_item.as_ptr() as usize, bound_number);
-
-        let card_row = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(12)
-            .margin_start(12)
-            .margin_end(12)
-            .css_classes(["contact-card-row"])
-            .build();
-        card_row.append(&icon);
-        card_row.append(&text_box);
-        card_row.append(&call_button);
-
-        list_item.set_child(Some(&card_row));
-    });
-
-    let numbers_bind = bound_numbers.clone();
-    factory.connect_bind(move |_, obj| {
-        let Some(list_item) = obj.downcast_ref::<gtk::ListItem>() else {
-            return;
-        };
-        let Some(item_obj) = list_item
-            .item()
-            .and_then(|o| o.downcast::<glib::BoxedAnyObject>().ok())
-        else {
-            return;
-        };
-        let Some(w) = list_item
-            .child()
-            .and_then(|c| RecentsRowWidgets::from_root(&c))
-        else {
-            return;
-        };
-
-        let entry = item_obj.borrow::<RecentsListItem>();
-        w.icon.set_icon_name(Some(entry.icon));
-        set_css_class(&w.icon, "missed", entry.warn);
-        set_css_class(&w.card_row, "first", entry.first_in_list);
-        set_css_class(&w.card_row, "last", entry.last_in_list);
-        w.title.set_text(&entry.title);
-        w.subtitle.set_text(&entry.subtitle);
-        if let Some(slot) = numbers_bind.borrow().get(&(list_item.as_ptr() as usize)) {
-            *slot.borrow_mut() = entry.raw_number.clone();
-        }
-    });
-
-    factory.connect_teardown(move |_, obj| {
-        if let Some(list_item) = obj.downcast_ref::<gtk::ListItem>() {
-            bound_numbers
-                .borrow_mut()
-                .remove(&(list_item.as_ptr() as usize));
-        }
-    });
-
-    let selection = gtk::NoSelection::new(Some(ui.recents_store.clone()));
-    ui.recents_view.set_model(Some(&selection));
-    ui.recents_view.set_factory(Some(&factory));
-
-    let ui_act = ui.clone();
-    ui.recents_view.connect_activate(move |_, pos| {
-        let Some(obj) = ui_act
-            .recents_store
-            .item(pos)
-            .and_then(|o| o.downcast::<glib::BoxedAnyObject>().ok())
-        else {
-            return;
-        };
-        let num = obj.borrow::<RecentsListItem>().raw_number.clone();
-        ui_act.show_details(&num);
-    });
 }
 
 /// A list page: a scrolled, clamped column.
@@ -711,24 +168,34 @@ impl Ui {
         let fav = scrolled_column(&self.favorites);
         self.views
             .add_titled_with_icon(&fav, Some("favorites"), "Favorites", "starred-symbolic");
-        // Recents (virtualized ListView inside ClampScrollable + ScrolledWindow)
-        wire_recents_list_view(self);
-        let recents_clamp = adw::ClampScrollable::builder()
-            .maximum_size(624)
-            .child(&self.recents_view)
-            .build();
+
+        // Recents (virtualized gtk::Scrollable list with cached per-row render nodes)
+        let recents_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let recents_probes = attach_theme_probes(&recents_page);
+        self.recents_view.set_theme_probes(recents_probes);
+        let ui_rec = self.clone();
+        self.recents_view.connect_activate(move |row, secondary| {
+            if let VirtualRow::Recent { raw_number, .. } = row {
+                if secondary {
+                    ui_rec.dial(raw_number);
+                } else {
+                    ui_rec.show_details(raw_number);
+                }
+            }
+        });
         let recents_scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
-            .child(&recents_clamp)
+            .child(&self.recents_view)
             .vexpand(true)
             .build();
+        recents_page.append(&recents_scroll);
         let recents_empty = adw::StatusPage::builder()
             .icon_name("document-open-recent-symbolic")
             .title("No calls yet")
             .description("Calls you make and receive show here.")
             .vexpand(true)
             .build();
-        self.recents_stack.add_named(&recents_scroll, Some("list"));
+        self.recents_stack.add_named(&recents_page, Some("list"));
         self.recents_stack.add_named(&recents_empty, Some("empty"));
         self.recents_stack.set_vexpand(true);
         self.views.add_titled_with_icon(
@@ -737,8 +204,11 @@ impl Ui {
             "Recents",
             "document-open-recent-symbolic",
         );
-        // Contacts
+
+        // Contacts (virtualized gtk::Scrollable list with cached per-row render nodes)
         let contacts = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let contacts_probes = attach_theme_probes(&contacts);
+        self.contacts_view.set_theme_probes(contacts_probes);
         let search_clamp = adw::Clamp::builder()
             .maximum_size(600)
             .child(&self.contacts_search)
@@ -747,16 +217,9 @@ impl Ui {
             .margin_top(8)
             .build();
         contacts.append(&search_clamp);
-        // ClampScrollable forwards GtkScrollable straight to ListView so GTK4
-        // only materializes rows visible in the viewport while centering on
-        // wide windows without allocating an AdwClamp per row.
-        let contacts_clamp = adw::ClampScrollable::builder()
-            .maximum_size(624)
-            .child(&self.contacts_view)
-            .build();
         let contacts_scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
-            .child(&contacts_clamp)
+            .child(&self.contacts_view)
             .vexpand(true)
             .build();
         self.contacts_stack
@@ -765,23 +228,19 @@ impl Ui {
             .add_named(&self.contacts_empty, Some("empty"));
         self.contacts_stack.set_vexpand(true);
         contacts.append(&self.contacts_stack);
-        let ui = self.clone();
-        self.contacts_view.connect_activate(move |_, pos| {
-            let Some(obj) = ui
-                .contacts_store
-                .item(pos)
-                .and_then(|o| o.downcast::<glib::BoxedAnyObject>().ok())
-            else {
-                return;
-            };
-            let uid = match &*obj.borrow::<ContactListItem>() {
-                ContactListItem::Contact { uid, .. } => Some(uid.clone()),
-                ContactListItem::ImportFooter => None,
-            };
-            if let Some(uid) = uid {
-                ui.show_contact(&uid);
-            }
-        });
+        let ui_con = self.clone();
+        self.contacts_view
+            .connect_activate(move |row, _secondary| match row {
+                VirtualRow::Contact { uid, .. } => ui_con.show_contact(uid),
+                VirtualRow::ImportFooter => {
+                    let _ = gtk::prelude::WidgetExt::activate_action(
+                        &ui_con.window,
+                        "app.import-vcf",
+                        None,
+                    );
+                }
+                _ => {}
+            });
         self.views.add_titled_with_icon(
             &contacts,
             Some("contacts"),
@@ -791,6 +250,7 @@ impl Ui {
         let ui = self.clone();
         self.contacts_search
             .connect_search_changed(move |_| ui.refresh_contacts());
+
         // Keypad
         let keypad = self.build_keypad();
         self.views.add_titled_with_icon(
@@ -1078,7 +538,7 @@ impl Ui {
             .unwrap_or_default();
         let total = calls.len();
         let mut numbers = Vec::with_capacity(total);
-        let mut objects = Vec::with_capacity(total);
+        let mut rows = Vec::with_capacity(total);
         if total > 0 {
             let now = omatel_store::now_ms();
             let book = self.book.borrow();
@@ -1091,7 +551,7 @@ impl Ui {
                     subtitle.push_str(&format!(" · {}", util::format_duration(c.duration)));
                 }
                 numbers.push(c.raw_number.clone());
-                objects.push(glib::BoxedAnyObject::new(RecentsListItem {
+                rows.push(VirtualRow::Recent {
                     raw_number: c.raw_number,
                     title,
                     subtitle,
@@ -1099,11 +559,10 @@ impl Ui {
                     warn,
                     first_in_list: idx == 0,
                     last_in_list: idx + 1 == total,
-                }));
+                });
             }
         }
-        self.recents_store
-            .splice(0, self.recents_store.n_items(), &objects);
+        self.recents_view.set_rows(rows);
         self.recents_stack
             .set_visible_child_name(if total == 0 { "empty" } else { "list" });
         *self.recent_numbers.borrow_mut() = numbers;
@@ -1112,16 +571,13 @@ impl Ui {
 
     pub fn refresh_contacts(self: &Rc<Self>) {
         let q = self.contacts_search.text().to_string();
-        let (items, uids) = {
+        let (rows, uids) = {
             let book = self.book.borrow();
             let found = book.search(&q);
             build_contact_items(&found, &q, &self.region)
         };
         let empty = uids.is_empty();
-        let objects: Vec<glib::BoxedAnyObject> =
-            items.into_iter().map(glib::BoxedAnyObject::new).collect();
-        self.contacts_store
-            .splice(0, self.contacts_store.n_items(), &objects);
+        self.contacts_view.set_rows(rows);
         self.contacts_stack
             .set_visible_child_name(if empty { "empty" } else { "list" });
         if empty && !q.is_empty() {
@@ -1142,7 +598,8 @@ impl Ui {
 mod tests {
     use omatel_contacts::{Contact, Phone, PhoneKind};
 
-    use super::{build_contact_items, ContactListItem};
+    use super::build_contact_items;
+    use crate::vlist::{VirtualRow, AVATAR_COLOR_COUNT};
 
     fn make_contact(uid: &str, name: &str, phone: Option<&str>, starred: bool) -> Contact {
         let mut c = Contact::new(name);
@@ -1167,14 +624,20 @@ mod tests {
 
         let (items, uids) = build_contact_items(&refs, "", "US");
         assert_eq!(uids, vec!["u1", "u2", "u3"]);
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 6);
 
-        assert!(matches!(
-            &items[0],
-            ContactListItem::Contact {
-                uid,
-                header: Some('A'),
+        assert_eq!(
+            items[0],
+            VirtualRow::Header {
+                letter: "A".into(),
                 first_in_list: true,
+            }
+        );
+        assert!(matches!(
+            &items[1],
+            VirtualRow::Contact {
+                uid,
+                first_in_list: false,
                 last_in_list: false,
                 starred: true,
                 subtitle: Some(_),
@@ -1182,10 +645,9 @@ mod tests {
             } if uid == "u1"
         ));
         assert!(matches!(
-            &items[1],
-            ContactListItem::Contact {
+            &items[2],
+            VirtualRow::Contact {
                 uid,
-                header: None,
                 first_in_list: false,
                 last_in_list: false,
                 starred: false,
@@ -1193,17 +655,23 @@ mod tests {
                 ..
             } if uid == "u2"
         ));
+        assert_eq!(
+            items[3],
+            VirtualRow::Header {
+                letter: "B".into(),
+                first_in_list: false,
+            }
+        );
         assert!(matches!(
-            &items[2],
-            ContactListItem::Contact {
+            &items[4],
+            VirtualRow::Contact {
                 uid,
-                header: Some('B'),
                 first_in_list: false,
                 last_in_list: true,
                 ..
             } if uid == "u3"
         ));
-        assert_eq!(items[3], ContactListItem::ImportFooter);
+        assert_eq!(items[5], VirtualRow::ImportFooter);
     }
 
     #[test]
@@ -1216,8 +684,7 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert!(matches!(
             &items[0],
-            ContactListItem::Contact {
-                header: None,
+            VirtualRow::Contact {
                 first_in_list: true,
                 last_in_list: true,
                 ..
@@ -1242,6 +709,6 @@ mod tests {
         let c1 = super::avatar_color_index("Alice Smith");
         let c2 = super::avatar_color_index("Alice Smith");
         assert_eq!(c1, c2);
-        assert!(usize::from(c1) < super::AVATAR_COLOR_COUNT);
+        assert!(usize::from(c1) < AVATAR_COLOR_COUNT);
     }
 }

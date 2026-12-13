@@ -22,6 +22,7 @@ use omatel_store::{BlockList, CallLog};
 
 use crate::script::{self, Step};
 use crate::util;
+use crate::vlist::VirtualList;
 use crate::Cli;
 
 pub const APP_ID: &str = "org.omamobile.Phone";
@@ -48,33 +49,8 @@ const EXTRA_CSS: &str = "
 .route-note { font-size: 12px; opacity: 0.7; }
 .call-button, .hangup-button { padding: 0; min-width: 76px; min-height: 76px; }
 .incall-toggle { padding: 0; }
-listview.contacts-listview { background: transparent; padding: 12px 0; }
-listview.contacts-listview > row { padding: 0; background: transparent; border-radius: 12px; transition: none; }
-.contact-header-row {
-  background-color: var(--card-bg-color);
-  color: var(--card-fg-color);
-  border-bottom: 1px solid alpha(currentColor, 0.08);
-}
-.contact-header-row.first {
-  border-top-left-radius: 12px;
-  border-top-right-radius: 12px;
-}
-.contact-card-row {
-  background-color: var(--card-bg-color);
-  color: var(--card-fg-color);
-  padding: 8px 12px;
-  min-height: 54px;
-  border-bottom: 1px solid alpha(currentColor, 0.08);
-}
-.contact-card-row.first {
-  border-top-left-radius: 12px;
-  border-top-right-radius: 12px;
-}
-.contact-card-row.last {
-  border-bottom-left-radius: 12px;
-  border-bottom-right-radius: 12px;
-  border-bottom: none;
-}
+.vlist-card-fg { color: var(--card-fg-color); }
+.vlist-card-bg-probe { color: var(--card-bg-color); }
 /* After touch, no hover or press look on the tabs that aren't selected:
    GTK leaves :hover on the widget under the last touch point, or under a
    pointer that never moved once the layout shifts, and on the tab bar it
@@ -179,11 +155,9 @@ pub struct Ui {
     pub call_button: gtk::Button,
     // Other tabs
     pub favorites: gtk::Box,
-    pub recents_store: gio::ListStore,
-    pub recents_view: gtk::ListView,
+    pub recents_view: VirtualList,
     pub recents_stack: gtk::Stack,
-    pub contacts_store: gio::ListStore,
-    pub contacts_view: gtk::ListView,
+    pub contacts_view: VirtualList,
     pub contacts_search: gtk::SearchEntry,
     pub contacts_empty: adw::StatusPage,
     /// "Import contacts…" on the empty Contacts tab.
@@ -273,13 +247,8 @@ impl Ui {
             .halign(gtk::Align::Center)
             .build();
 
-        let recents_store = gio::ListStore::new::<glib::BoxedAnyObject>();
-        let recents_view = gtk::ListView::builder()
-            .single_click_activate(true)
-            .css_classes(["contacts-listview"])
-            .build();
-        let contacts_store = gio::ListStore::new::<glib::BoxedAnyObject>();
-        let contacts_view = crate::views::build_contacts_list_view(&contacts_store);
+        let recents_view = VirtualList::new();
+        let contacts_view = VirtualList::new();
         let contacts_search = gtk::SearchEntry::builder()
             .placeholder_text("Search contacts")
             .build();
@@ -311,10 +280,8 @@ impl Ui {
             suggestions,
             call_button,
             favorites: gtk::Box::new(gtk::Orientation::Vertical, 18),
-            recents_store,
             recents_view,
             recents_stack: gtk::Stack::new(),
-            contacts_store,
             contacts_view,
             contacts_search,
             contacts_empty,
