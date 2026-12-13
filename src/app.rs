@@ -49,10 +49,7 @@ const EXTRA_CSS: &str = "
 .call-button, .hangup-button { padding: 0; min-width: 76px; min-height: 76px; }
 .incall-toggle { padding: 0; }
 listview.contacts-listview { background: transparent; padding: 12px 0; }
-listview.contacts-listview > row { padding: 0; background: transparent; }
-listview.contacts-listview > row:hover,
-listview.contacts-listview > row:active,
-listview.contacts-listview > row:focus { background: transparent; }
+listview.contacts-listview > row { padding: 0; background: transparent; border-radius: 12px; transition: none; }
 .contact-header-row {
   background-color: var(--card-bg-color);
   color: var(--card-fg-color);
@@ -78,18 +75,38 @@ listview.contacts-listview > row:focus { background: transparent; }
   border-bottom-right-radius: 12px;
   border-bottom: none;
 }
-listview.contacts-listview > row:hover .contact-card-row {
-  background-color: color-mix(in srgb, var(--card-bg-color) 93%, currentColor);
+.contact-avatar {
+  min-width: 40px;
+  min-height: 40px;
+  border-radius: 9999px;
+  font-weight: 700;
+  font-size: 15px;
+  color: #ffffff;
 }
-listview.contacts-listview > row:active .contact-card-row {
+.avatar-c0  { background-color: #3584e4; }
+.avatar-c1  { background-color: #2ec27e; }
+.avatar-c2  { background-color: #e5a50a; }
+.avatar-c3  { background-color: #ff7800; }
+.avatar-c4  { background-color: #e01b24; }
+.avatar-c5  { background-color: #9141ac; }
+.avatar-c6  { background-color: #63452c; }
+.avatar-c7  { background-color: #1c71d8; }
+.avatar-c8  { background-color: #26a269; }
+.avatar-c9  { background-color: #c64600; }
+.avatar-c10 { background-color: #a51d2d; }
+.avatar-c11 { background-color: #813d9c; }
+.avatar-c12 { background-color: #865e3c; }
+.avatar-c13 { background-color: #2190a4; }
+.contact-card-row:active {
   background-color: color-mix(in srgb, var(--card-bg-color) 86%, currentColor);
 }
 /* After touch, no hover or press look on the tabs that aren't selected:
    GTK leaves :hover on the widget under the last touch point, or under a
    pointer that never moved once the layout shifts, and on the tab bar it
-   looks like a second selected tab. See Ui::watch_touch. */
-window.touch-input viewswitcherbar button.toggle:not(:checked):hover,
-window.touch-input viewswitcherbar button.toggle:not(:checked):active {
+   looks like a second selected tab. Scoped to viewswitcherbar so toggling
+   touch-input never invalidates CSS across the whole window. */
+viewswitcherbar.touch-input button.toggle:not(:checked):hover,
+viewswitcherbar.touch-input button.toggle:not(:checked):active {
   background-color: transparent;
   box-shadow: none;
 }
@@ -187,7 +204,9 @@ pub struct Ui {
     pub call_button: gtk::Button,
     // Other tabs
     pub favorites: gtk::Box,
-    pub recents: gtk::Box,
+    pub recents_store: gio::ListStore,
+    pub recents_view: gtk::ListView,
+    pub recents_stack: gtk::Stack,
     pub contacts_store: gio::ListStore,
     pub contacts_view: gtk::ListView,
     pub contacts_search: gtk::SearchEntry,
@@ -279,6 +298,11 @@ impl Ui {
             .halign(gtk::Align::Center)
             .build();
 
+        let recents_store = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let recents_view = gtk::ListView::builder()
+            .single_click_activate(true)
+            .css_classes(["contacts-listview"])
+            .build();
         let contacts_store = gio::ListStore::new::<glib::BoxedAnyObject>();
         let contacts_view = crate::views::build_contacts_list_view(&contacts_store);
         let contacts_search = gtk::SearchEntry::builder()
@@ -312,7 +336,9 @@ impl Ui {
             suggestions,
             call_button,
             favorites: gtk::Box::new(gtk::Orientation::Vertical, 18),
-            recents: gtk::Box::new(gtk::Orientation::Vertical, 0),
+            recents_store,
+            recents_view,
+            recents_stack: gtk::Stack::new(),
             contacts_store,
             contacts_view,
             contacts_search,
@@ -382,7 +408,7 @@ impl Ui {
 
         self.build_tabs();
         tabs_keep_focus_off_click(&switcher);
-        self.watch_touch();
+        self.watch_touch(&switcher);
         let root = adw::NavigationPage::new(&toolbar, "Phone");
         root.set_tag(Some("root"));
         self.nav.add(&root);
@@ -408,19 +434,19 @@ impl Ui {
     }
 
     /// Tracks whether the last input was touch and puts `touch-input` on
-    /// the window while it was, which turns off hover styling on the tab
-    /// bar (EXTRA_CSS). A mouse that moves turns it back on.
-    fn watch_touch(&self) {
+    /// the tab bar while it was, which turns off hover styling on unselected
+    /// tabs (EXTRA_CSS) without invalidating CSS across the whole window.
+    fn watch_touch(&self, switcher: &adw::ViewSwitcherBar) {
         let mode = RefCell::new(util::TouchMode::default());
         let legacy = gtk::EventControllerLegacy::new();
         legacy.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let window = self.window.clone();
+        let switcher = switcher.clone();
         legacy.connect_event(move |_, event| {
             if mode.borrow_mut().feed(input_event(event)) {
                 if mode.borrow().is_touch() {
-                    window.add_css_class("touch-input");
+                    switcher.add_css_class("touch-input");
                 } else {
-                    window.remove_css_class("touch-input");
+                    switcher.remove_css_class("touch-input");
                 }
             }
             glib::Propagation::Proceed
