@@ -7,10 +7,118 @@ use adw::prelude::*;
 use gtk::glib;
 use gtk4 as gtk;
 use libadwaita as adw;
-use omatel_contacts::number;
+use omatel_contacts::{number, Contact};
 
 use crate::app::{build_dialpad, Ui};
 use crate::util;
+use crate::vlist::{ThemeProbes, VirtualRow, AVATAR_COLOR_COUNT};
+
+/// Compute 1-2 uppercase initials matching AdwAvatar's display style without
+/// invoking Pango or GTK CSS re-matching on every recycled list row.
+pub fn contact_initials(name: &str) -> String {
+    let mut words = name.split_whitespace();
+    let Some(first) = words.next() else {
+        return "?".to_string();
+    };
+    let mut out = String::new();
+    if let Some(ch) = first.chars().next() {
+        for u in ch.to_uppercase() {
+            out.push(u);
+        }
+    }
+    if let Some(last) = words.last() {
+        if let Some(ch) = last.chars().next() {
+            for u in ch.to_uppercase() {
+                out.push(u);
+            }
+        }
+    }
+    if out.is_empty() {
+        "?".to_string()
+    } else {
+        out
+    }
+}
+
+/// Deterministic avatar color index in `0..14` for a contact name.
+pub fn avatar_color_index(name: &str) -> u8 {
+    let mut hash: u32 = 5381;
+    for b in name.bytes() {
+        hash = hash.wrapping_mul(33).wrapping_add(u32::from(b));
+    }
+    (hash as usize % AVATAR_COLOR_COUNT) as u8
+}
+
+/// Build the virtualized model rows and parallel UID list for the Contacts tab.
+pub fn build_contact_items(
+    contacts: &[&Contact],
+    query: &str,
+    region: &str,
+) -> (Vec<VirtualRow>, Vec<String>) {
+    let show_headers = query.is_empty();
+    let total = contacts.len();
+    let mut items = Vec::with_capacity(total + 32);
+    let mut uids = Vec::with_capacity(total);
+    let mut last_letter: Option<char> = None;
+
+    for (idx, c) in contacts.iter().enumerate() {
+        let name = c.display_name();
+        let letter = name
+            .chars()
+            .next()
+            .map(|ch| ch.to_uppercase().next().unwrap_or(ch))
+            .unwrap_or('#');
+        let added_header = if show_headers && last_letter != Some(letter) {
+            last_letter = Some(letter);
+            items.push(VirtualRow::Header {
+                letter: letter.to_string(),
+                first_in_list: items.is_empty(),
+            });
+            true
+        } else {
+            false
+        };
+        let initials = contact_initials(&name);
+        let color_idx = avatar_color_index(&name);
+        let subtitle = c.phones.first().map(|p| number::display(&p.number, region));
+        uids.push(c.uid.clone());
+        items.push(VirtualRow::Contact {
+            uid: c.uid.clone(),
+            name,
+            initials,
+            color_idx,
+            subtitle,
+            starred: c.starred(),
+            first_in_list: idx == 0 && !added_header,
+            last_in_list: idx + 1 == total,
+        });
+    }
+
+    if show_headers && total > 0 {
+        items.push(VirtualRow::ImportFooter);
+    }
+
+    (items, uids)
+}
+
+fn attach_theme_probes(container: &gtk::Box) -> ThemeProbes {
+    let card_bg = gtk::Box::builder()
+        .css_classes(["vlist-card-bg-probe"])
+        .can_target(false)
+        .focusable(false)
+        .build();
+    let missed_fg = gtk::Box::builder()
+        .css_classes(["missed"])
+        .can_target(false)
+        .focusable(false)
+        .build();
+    container.append(&card_bg);
+    container.append(&missed_fg);
+    ThemeProbes {
+        card_bg: card_bg.upcast(),
+        missed_fg: missed_fg.upcast(),
+    }
+}
 
 /// A list page: a scrolled, clamped column.
 pub fn scrolled_column(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
@@ -60,16 +168,47 @@ impl Ui {
         let fav = scrolled_column(&self.favorites);
         self.views
             .add_titled_with_icon(&fav, Some("favorites"), "Favorites", "starred-symbolic");
-        // Recents
-        let rec = scrolled_column(&self.recents);
+
+        // Recents (virtualized gtk::Scrollable list with cached per-row render nodes)
+        let recents_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let recents_probes = attach_theme_probes(&recents_page);
+        self.recents_view.set_theme_probes(recents_probes);
+        let ui_rec = self.clone();
+        self.recents_view.connect_activate(move |row, secondary| {
+            if let VirtualRow::Recent { raw_number, .. } = row {
+                if secondary {
+                    ui_rec.dial(raw_number);
+                } else {
+                    ui_rec.show_details(raw_number);
+                }
+            }
+        });
+        let recents_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&self.recents_view)
+            .vexpand(true)
+            .build();
+        recents_page.append(&recents_scroll);
+        let recents_empty = adw::StatusPage::builder()
+            .icon_name("document-open-recent-symbolic")
+            .title("No calls yet")
+            .description("Calls you make and receive show here.")
+            .vexpand(true)
+            .build();
+        self.recents_stack.add_named(&recents_page, Some("list"));
+        self.recents_stack.add_named(&recents_empty, Some("empty"));
+        self.recents_stack.set_vexpand(true);
         self.views.add_titled_with_icon(
-            &rec,
+            &self.recents_stack,
             Some("recents"),
             "Recents",
             "document-open-recent-symbolic",
         );
-        // Contacts
+
+        // Contacts (virtualized gtk::Scrollable list with cached per-row render nodes)
         let contacts = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let contacts_probes = attach_theme_probes(&contacts);
+        self.contacts_view.set_theme_probes(contacts_probes);
         let search_clamp = adw::Clamp::builder()
             .maximum_size(600)
             .child(&self.contacts_search)
@@ -78,16 +217,30 @@ impl Ui {
             .margin_top(8)
             .build();
         contacts.append(&search_clamp);
-        // The list, with "Import contacts…" under it.
-        let list_column = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        list_column.append(&self.contacts_list);
-        list_column.append(&self.contacts_list_import);
+        let contacts_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&self.contacts_view)
+            .vexpand(true)
+            .build();
         self.contacts_stack
-            .add_named(&scrolled_column(&list_column), Some("list"));
+            .add_named(&contacts_scroll, Some("list"));
         self.contacts_stack
             .add_named(&self.contacts_empty, Some("empty"));
         self.contacts_stack.set_vexpand(true);
         contacts.append(&self.contacts_stack);
+        let ui_con = self.clone();
+        self.contacts_view
+            .connect_activate(move |row, _secondary| match row {
+                VirtualRow::Contact { uid, .. } => ui_con.show_contact(uid),
+                VirtualRow::ImportFooter => {
+                    let _ = gtk::prelude::WidgetExt::activate_action(
+                        &ui_con.window,
+                        "app.import-vcf",
+                        None,
+                    );
+                }
+                _ => {}
+            });
         self.views.add_titled_with_icon(
             &contacts,
             Some("contacts"),
@@ -97,6 +250,7 @@ impl Ui {
         let ui = self.clone();
         self.contacts_search
             .connect_search_changed(move |_| ui.refresh_contacts());
+
         // Keypad
         let keypad = self.build_keypad();
         self.views.add_titled_with_icon(
@@ -377,126 +531,56 @@ impl Ui {
     }
 
     pub fn refresh_recents(self: &Rc<Self>) {
-        clear_box(&self.recents);
         let calls = self
             .log
             .as_ref()
             .and_then(|l| l.recent(200).ok())
             .unwrap_or_default();
-        let mut numbers = Vec::new();
-        if calls.is_empty() {
-            self.recents.append(
-                &adw::StatusPage::builder()
-                    .icon_name("document-open-recent-symbolic")
-                    .title("No calls yet")
-                    .description("Calls you make and receive show here.")
-                    .vexpand(true)
-                    .build(),
-            );
-        } else {
-            let list = gtk::ListBox::builder()
-                .selection_mode(gtk::SelectionMode::None)
-                .css_classes(["boxed-list"])
-                .build();
+        let total = calls.len();
+        let mut numbers = Vec::with_capacity(total);
+        let mut rows = Vec::with_capacity(total);
+        if total > 0 {
             let now = omatel_store::now_ms();
             let book = self.book.borrow();
-            for c in calls {
+            for (idx, c) in calls.into_iter().enumerate() {
                 let name = book.name_for(&c.raw_number);
-                let title = name
-                    .clone()
-                    .unwrap_or_else(|| number::display(&c.raw_number, &self.region));
+                let title = name.unwrap_or_else(|| number::display(&c.raw_number, &self.region));
                 let (icon, warn, word) = util::outcome_look(c.direction, c.outcome);
-                let mut sub = format!("{word} · {}", util::relative_time(c.started_at, now));
+                let mut subtitle = format!("{word} · {}", util::relative_time(c.started_at, now));
                 if c.duration > 0 {
-                    sub.push_str(&format!(" · {}", util::format_duration(c.duration)));
+                    subtitle.push_str(&format!(" · {}", util::format_duration(c.duration)));
                 }
-                let row = adw::ActionRow::builder()
-                    .title(glib::markup_escape_text(&title).as_str())
-                    .subtitle(sub)
-                    .activatable(true)
-                    .build();
-                let img = gtk::Image::from_icon_name(icon);
-                if warn {
-                    img.add_css_class("missed");
-                    row.add_css_class("missed-row");
-                }
-                row.add_prefix(&img);
-                let call = icon_button("call-start-symbolic", "Call back");
-                let ui = self.clone();
-                let n = c.raw_number.clone();
-                call.connect_clicked(move |_| ui.dial(&n));
-                row.add_suffix(&call);
-                let ui = self.clone();
-                let n = c.raw_number.clone();
-                row.connect_activated(move |_| ui.show_details(&n));
                 numbers.push(c.raw_number.clone());
-                list.append(&row);
+                rows.push(VirtualRow::Recent {
+                    raw_number: c.raw_number,
+                    title,
+                    subtitle,
+                    icon,
+                    warn,
+                    first_in_list: idx == 0,
+                    last_in_list: idx + 1 == total,
+                });
             }
-            self.recents.append(&list);
         }
+        self.recents_view.set_rows(rows);
+        self.recents_stack
+            .set_visible_child_name(if total == 0 { "empty" } else { "list" });
         *self.recent_numbers.borrow_mut() = numbers;
         self.update_missed_badge();
     }
 
     pub fn refresh_contacts(self: &Rc<Self>) {
-        clear_list(&self.contacts_list);
         let q = self.contacts_search.text().to_string();
-        let book = self.book.borrow();
-        let found = book.search(&q);
-        let mut uids = Vec::new();
-        let mut last_letter: Option<char> = None;
-        for c in &found {
-            let name = c.display_name();
-            let letter = name
-                .chars()
-                .next()
-                .map(|ch| ch.to_uppercase().next().unwrap_or(ch))
-                .unwrap_or('#');
-            let row = adw::ActionRow::builder()
-                .title(glib::markup_escape_text(&name).as_str())
-                .activatable(true)
-                .build();
-            if q.is_empty() && last_letter != Some(letter) {
-                last_letter = Some(letter);
-                row.set_widget_name(&format!("letter-{letter}"));
-            }
-            if let Some(p) = c.phones.first() {
-                row.set_subtitle(&number::display(&p.number, &self.region));
-            }
-            row.add_prefix(&avatar(Some(&name), 40));
-            if c.starred() {
-                row.add_suffix(&gtk::Image::from_icon_name("starred-symbolic"));
-            }
-            let ui = self.clone();
-            let uid = c.uid.clone();
-            row.connect_activated(move |_| ui.show_contact(&uid));
-            uids.push(c.uid.clone());
-            self.contacts_list.append(&row);
-        }
-        // Letter headers between groups when not searching.
-        if q.is_empty() {
-            self.contacts_list.set_header_func(|row, _before| {
-                let n = row.widget_name();
-                match n.strip_prefix("letter-") {
-                    Some(l) => row.set_header(Some(
-                        &gtk::Label::builder()
-                            .label(l)
-                            .xalign(0.0)
-                            .margin_start(12)
-                            .margin_top(6)
-                            .margin_bottom(6)
-                            .css_classes(["heading", "dim-label"])
-                            .build(),
-                    )),
-                    None => row.set_header(None::<&gtk::Widget>),
-                }
-            });
-        } else {
-            self.contacts_list.unset_header_func();
-        }
+        let (rows, uids) = {
+            let book = self.book.borrow();
+            let found = book.search(&q);
+            build_contact_items(&found, &q, &self.region)
+        };
+        let empty = uids.is_empty();
+        self.contacts_view.set_rows(rows);
         self.contacts_stack
-            .set_visible_child_name(if found.is_empty() { "empty" } else { "list" });
-        if found.is_empty() && !q.is_empty() {
+            .set_visible_child_name(if empty { "empty" } else { "list" });
+        if empty && !q.is_empty() {
             self.contacts_empty.set_title("No matches");
             self.contacts_empty.set_description(None);
             self.contacts_empty_import.set_visible(false);
@@ -506,7 +590,125 @@ impl Ui {
                 .set_description(Some(crate::app::NO_CONTACTS_HINT));
             self.contacts_empty_import.set_visible(true);
         }
-        self.contacts_list_import.set_visible(q.is_empty());
         *self.contact_uids.borrow_mut() = uids;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use omatel_contacts::{Contact, Phone, PhoneKind};
+
+    use super::build_contact_items;
+    use crate::vlist::{VirtualRow, AVATAR_COLOR_COUNT};
+
+    fn make_contact(uid: &str, name: &str, phone: Option<&str>, starred: bool) -> Contact {
+        let mut c = Contact::new(name);
+        c.uid = uid.to_string();
+        if let Some(p) = phone {
+            c.phones.push(Phone {
+                number: p.to_string(),
+                kind: PhoneKind::Mobile,
+                label: String::new(),
+            });
+        }
+        c.set_starred(starred);
+        c
+    }
+
+    #[test]
+    fn groups_letters_and_appends_import_footer_when_not_searching() {
+        let c1 = make_contact("u1", "alice", Some("+12025550101"), true);
+        let c2 = make_contact("u2", "Aaron", None, false);
+        let c3 = make_contact("u3", "Bob", Some("+12025550102"), false);
+        let refs = [&c1, &c2, &c3];
+
+        let (items, uids) = build_contact_items(&refs, "", "US");
+        assert_eq!(uids, vec!["u1", "u2", "u3"]);
+        assert_eq!(items.len(), 6);
+
+        assert_eq!(
+            items[0],
+            VirtualRow::Header {
+                letter: "A".into(),
+                first_in_list: true,
+            }
+        );
+        assert!(matches!(
+            &items[1],
+            VirtualRow::Contact {
+                uid,
+                first_in_list: false,
+                last_in_list: false,
+                starred: true,
+                subtitle: Some(_),
+                ..
+            } if uid == "u1"
+        ));
+        assert!(matches!(
+            &items[2],
+            VirtualRow::Contact {
+                uid,
+                first_in_list: false,
+                last_in_list: false,
+                starred: false,
+                subtitle: None,
+                ..
+            } if uid == "u2"
+        ));
+        assert_eq!(
+            items[3],
+            VirtualRow::Header {
+                letter: "B".into(),
+                first_in_list: false,
+            }
+        );
+        assert!(matches!(
+            &items[4],
+            VirtualRow::Contact {
+                uid,
+                first_in_list: false,
+                last_in_list: true,
+                ..
+            } if uid == "u3"
+        ));
+        assert_eq!(items[5], VirtualRow::ImportFooter);
+    }
+
+    #[test]
+    fn omits_headers_and_import_footer_when_searching() {
+        let c1 = make_contact("u1", "Alice", Some("+12025550101"), false);
+        let refs = [&c1];
+
+        let (items, uids) = build_contact_items(&refs, "ali", "US");
+        assert_eq!(uids, vec!["u1"]);
+        assert_eq!(items.len(), 1);
+        assert!(matches!(
+            &items[0],
+            VirtualRow::Contact {
+                first_in_list: true,
+                last_in_list: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn empty_contacts_produces_no_footer() {
+        let (items, uids) = build_contact_items(&[], "", "US");
+        assert!(items.is_empty());
+        assert!(uids.is_empty());
+    }
+
+    #[test]
+    fn computes_initials_and_deterministic_avatar_color() {
+        assert_eq!(super::contact_initials("Alice Smith"), "AS");
+        assert_eq!(super::contact_initials("alice"), "A");
+        assert_eq!(super::contact_initials("John Paul Jones"), "JJ");
+        assert_eq!(super::contact_initials("+1 202 555 0101"), "+0");
+        assert_eq!(super::contact_initials("   "), "?");
+        let c1 = super::avatar_color_index("Alice Smith");
+        let c2 = super::avatar_color_index("Alice Smith");
+        assert_eq!(c1, c2);
+        assert!(usize::from(c1) < AVATAR_COLOR_COUNT);
     }
 }

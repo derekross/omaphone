@@ -22,6 +22,7 @@ use omatel_store::{BlockList, CallLog};
 
 use crate::script::{self, Step};
 use crate::util;
+use crate::vlist::VirtualList;
 use crate::Cli;
 
 pub const APP_ID: &str = "org.omamobile.Phone";
@@ -48,12 +49,15 @@ const EXTRA_CSS: &str = "
 .route-note { font-size: 12px; opacity: 0.7; }
 .call-button, .hangup-button { padding: 0; min-width: 76px; min-height: 76px; }
 .incall-toggle { padding: 0; }
+.vlist-card-fg { color: var(--card-fg-color); }
+.vlist-card-bg-probe { color: var(--card-bg-color); }
 /* After touch, no hover or press look on the tabs that aren't selected:
    GTK leaves :hover on the widget under the last touch point, or under a
    pointer that never moved once the layout shifts, and on the tab bar it
-   looks like a second selected tab. See Ui::watch_touch. */
-window.touch-input viewswitcherbar button.toggle:not(:checked):hover,
-window.touch-input viewswitcherbar button.toggle:not(:checked):active {
+   looks like a second selected tab. Scoped to viewswitcherbar so toggling
+   touch-input never invalidates CSS across the whole window. */
+viewswitcherbar.touch-input button.toggle:not(:checked):hover,
+viewswitcherbar.touch-input button.toggle:not(:checked):active {
   background-color: transparent;
   box-shadow: none;
 }
@@ -151,14 +155,13 @@ pub struct Ui {
     pub call_button: gtk::Button,
     // Other tabs
     pub favorites: gtk::Box,
-    pub recents: gtk::Box,
-    pub contacts_list: gtk::ListBox,
+    pub recents_view: VirtualList,
+    pub recents_stack: gtk::Stack,
+    pub contacts_view: VirtualList,
     pub contacts_search: gtk::SearchEntry,
     pub contacts_empty: adw::StatusPage,
     /// "Import contacts…" on the empty Contacts tab.
     pub contacts_empty_import: gtk::Button,
-    /// "Import contacts…" under the contacts list.
-    pub contacts_list_import: gtk::Button,
     pub contacts_stack: gtk::Stack,
     pub call: CallPage,
     pub incoming: IncomingPage,
@@ -244,10 +247,8 @@ impl Ui {
             .halign(gtk::Align::Center)
             .build();
 
-        let contacts_list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .css_classes(["boxed-list"])
-            .build();
+        let recents_view = VirtualList::new();
+        let contacts_view = VirtualList::new();
         let contacts_search = gtk::SearchEntry::builder()
             .placeholder_text("Search contacts")
             .build();
@@ -262,13 +263,6 @@ impl Ui {
             .title("No contacts yet")
             .description(NO_CONTACTS_HINT)
             .child(&contacts_empty_import)
-            .build();
-        let contacts_list_import = gtk::Button::builder()
-            .label("Import contacts…")
-            .css_classes(["pill"])
-            .halign(gtk::Align::Center)
-            .margin_top(18)
-            .action_name("app.import-vcf")
             .build();
 
         let ui = Rc::new(Ui {
@@ -286,12 +280,12 @@ impl Ui {
             suggestions,
             call_button,
             favorites: gtk::Box::new(gtk::Orientation::Vertical, 18),
-            recents: gtk::Box::new(gtk::Orientation::Vertical, 0),
-            contacts_list,
+            recents_view,
+            recents_stack: gtk::Stack::new(),
+            contacts_view,
             contacts_search,
             contacts_empty,
             contacts_empty_import,
-            contacts_list_import,
             contacts_stack: gtk::Stack::new(),
             call: build_call_page(),
             incoming: build_incoming_page(),
@@ -356,7 +350,7 @@ impl Ui {
 
         self.build_tabs();
         tabs_keep_focus_off_click(&switcher);
-        self.watch_touch();
+        self.watch_touch(&switcher);
         let root = adw::NavigationPage::new(&toolbar, "Phone");
         root.set_tag(Some("root"));
         self.nav.add(&root);
@@ -382,19 +376,19 @@ impl Ui {
     }
 
     /// Tracks whether the last input was touch and puts `touch-input` on
-    /// the window while it was, which turns off hover styling on the tab
-    /// bar (EXTRA_CSS). A mouse that moves turns it back on.
-    fn watch_touch(&self) {
+    /// the tab bar while it was, which turns off hover styling on unselected
+    /// tabs (EXTRA_CSS) without invalidating CSS across the whole window.
+    fn watch_touch(&self, switcher: &adw::ViewSwitcherBar) {
         let mode = RefCell::new(util::TouchMode::default());
         let legacy = gtk::EventControllerLegacy::new();
         legacy.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let window = self.window.clone();
+        let switcher = switcher.clone();
         legacy.connect_event(move |_, event| {
             if mode.borrow_mut().feed(input_event(event)) {
                 if mode.borrow().is_touch() {
-                    window.add_css_class("touch-input");
+                    switcher.add_css_class("touch-input");
                 } else {
-                    window.remove_css_class("touch-input");
+                    switcher.remove_css_class("touch-input");
                 }
             }
             glib::Propagation::Proceed
@@ -442,6 +436,11 @@ impl Ui {
         let tab = self.views.visible_child_name().unwrap_or_default();
         let contacts = tab == "contacts";
         self.header_add.set_visible(contacts);
+        if contacts {
+            // Focus the list view rather than the search entry so switching to
+            // Contacts does not immediately pop up the on-screen keyboard.
+            self.contacts_view.grab_focus();
+        }
         if tab == "recents" {
             if let Some(log) = &self.log {
                 let _ = log.mark_all_seen();
@@ -516,6 +515,9 @@ impl Ui {
             });
         }
         self.window.present();
+        if cli.contacts {
+            self.contacts_view.grab_focus();
+        }
         if let Some(text) = cli.script {
             if let Ok(steps) = script::parse(&text) {
                 glib::spawn_future_local(self.clone().run_script(steps));

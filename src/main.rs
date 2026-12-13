@@ -8,6 +8,7 @@ mod pages;
 mod script;
 mod util;
 mod views;
+mod vlist;
 
 use clap::Parser;
 use gtk4 as gtk;
