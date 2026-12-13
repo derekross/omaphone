@@ -4,13 +4,284 @@
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gtk::glib;
+use gtk::{gio, glib};
 use gtk4 as gtk;
 use libadwaita as adw;
-use omatel_contacts::number;
+use omatel_contacts::{number, Contact};
 
 use crate::app::{build_dialpad, Ui};
 use crate::util;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContactListItem {
+    Contact {
+        uid: String,
+        name: String,
+        subtitle: Option<String>,
+        starred: bool,
+        header: Option<char>,
+        first_in_list: bool,
+        last_in_list: bool,
+    },
+    ImportFooter,
+}
+
+/// Build the virtualized model items and parallel UID list for the Contacts tab.
+pub fn build_contact_items(
+    contacts: &[&Contact],
+    query: &str,
+    region: &str,
+) -> (Vec<ContactListItem>, Vec<String>) {
+    let show_headers = query.is_empty();
+    let total = contacts.len();
+    let mut items = Vec::with_capacity(total + usize::from(show_headers && total > 0));
+    let mut uids = Vec::with_capacity(total);
+    let mut last_letter: Option<char> = None;
+
+    for (idx, c) in contacts.iter().enumerate() {
+        let name = c.display_name();
+        let letter = name
+            .chars()
+            .next()
+            .map(|ch| ch.to_uppercase().next().unwrap_or(ch))
+            .unwrap_or('#');
+        let header = if show_headers && last_letter != Some(letter) {
+            last_letter = Some(letter);
+            Some(letter)
+        } else {
+            None
+        };
+        let subtitle = c.phones.first().map(|p| number::display(&p.number, region));
+        uids.push(c.uid.clone());
+        items.push(ContactListItem::Contact {
+            uid: c.uid.clone(),
+            name,
+            subtitle,
+            starred: c.starred(),
+            header,
+            first_in_list: idx == 0,
+            last_in_list: idx + 1 == total,
+        });
+    }
+
+    if show_headers && total > 0 {
+        items.push(ContactListItem::ImportFooter);
+    }
+
+    (items, uids)
+}
+
+struct ContactRowWidgets {
+    header_box: gtk::Box,
+    header_label: gtk::Label,
+    card_row: gtk::Box,
+    avatar: adw::Avatar,
+    title: gtk::Label,
+    subtitle: gtk::Label,
+    star: gtk::Image,
+    import_button: gtk::Button,
+}
+
+impl ContactRowWidgets {
+    fn from_clamp(clamp: &gtk::Widget) -> Option<Self> {
+        let col = clamp.downcast_ref::<adw::Clamp>()?.child()?;
+        let header_box = col.first_child()?.downcast::<gtk::Box>().ok()?;
+        let header_label = header_box.first_child()?.downcast::<gtk::Label>().ok()?;
+        let card_row = header_box.next_sibling()?.downcast::<gtk::Box>().ok()?;
+        let avatar = card_row.first_child()?.downcast::<adw::Avatar>().ok()?;
+        let text_box = avatar.next_sibling()?.downcast::<gtk::Box>().ok()?;
+        let title = text_box.first_child()?.downcast::<gtk::Label>().ok()?;
+        let subtitle = title.next_sibling()?.downcast::<gtk::Label>().ok()?;
+        let star = text_box.next_sibling()?.downcast::<gtk::Image>().ok()?;
+        let import_button = card_row.next_sibling()?.downcast::<gtk::Button>().ok()?;
+        Some(Self {
+            header_box,
+            header_label,
+            card_row,
+            avatar,
+            title,
+            subtitle,
+            star,
+            import_button,
+        })
+    }
+}
+
+fn set_css_class(widget: &impl IsA<gtk::Widget>, class: &str, active: bool) {
+    if active != widget.has_css_class(class) {
+        if active {
+            widget.add_css_class(class);
+        } else {
+            widget.remove_css_class(class);
+        }
+    }
+}
+
+fn set_visible_if_changed(widget: &impl IsA<gtk::Widget>, visible: bool) {
+    if widget.is_visible() != visible {
+        widget.set_visible(visible);
+    }
+}
+
+/// Build the virtualized Contacts `gtk::ListView` backed by `store`.
+/// Kept as the direct child of `gtk::ScrolledWindow` so GTK only allocates
+/// widgets for the rows visible in the viewport.
+pub fn build_contacts_list_view(store: &gio::ListStore) -> gtk::ListView {
+    // spelling: kept (GTK4 API name)
+    let factory = gtk::SignalListItemFactory::new(); // spelling: kept
+
+    factory.connect_setup(|_, obj| {
+        let Some(list_item) = obj.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+
+        let header_label = gtk::Label::builder()
+            .xalign(0.0)
+            .margin_start(12)
+            .margin_top(6)
+            .margin_bottom(6)
+            .css_classes(["heading", "dim-label"])
+            .build();
+        let header_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .css_classes(["contact-header-row"])
+            .build();
+        header_box.append(&header_label);
+
+        let avatar_w = adw::Avatar::new(40, None, true);
+        let title = gtk::Label::builder()
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["title"])
+            .build();
+        let subtitle = gtk::Label::builder()
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["subtitle", "dim-label", "caption"])
+            .build();
+        let text_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .valign(gtk::Align::Center)
+            .hexpand(true)
+            .build();
+        text_box.append(&title);
+        text_box.append(&subtitle);
+
+        let star = gtk::Image::builder()
+            .icon_name("starred-symbolic")
+            .valign(gtk::Align::Center)
+            .build();
+
+        let card_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(12)
+            .css_classes(["contact-card-row"])
+            .build();
+        card_row.append(&avatar_w);
+        card_row.append(&text_box);
+        card_row.append(&star);
+
+        let import_button = gtk::Button::builder()
+            .label("Import contacts…")
+            .css_classes(["pill"])
+            .halign(gtk::Align::Center)
+            .margin_top(18)
+            .margin_bottom(6)
+            .action_name("app.import-vcf")
+            .build();
+
+        let col = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        col.append(&header_box);
+        col.append(&card_row);
+        col.append(&import_button);
+
+        let clamp = adw::Clamp::builder()
+            .maximum_size(600)
+            .margin_start(12)
+            .margin_end(12)
+            .child(&col)
+            .build();
+
+        list_item.set_child(Some(&clamp));
+    });
+
+    factory.connect_bind(|_, obj| {
+        let Some(list_item) = obj.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let Some(item_obj) = list_item
+            .item()
+            .and_then(|o| o.downcast::<glib::BoxedAnyObject>().ok())
+        else {
+            return;
+        };
+        let Some(w) = list_item
+            .child()
+            .and_then(|c| ContactRowWidgets::from_clamp(&c))
+        else {
+            return;
+        };
+
+        let entry = item_obj.borrow::<ContactListItem>();
+        match &*entry {
+            ContactListItem::Contact {
+                name,
+                subtitle,
+                starred,
+                header,
+                first_in_list,
+                last_in_list,
+                ..
+            } => {
+                list_item.set_activatable(true);
+                list_item.set_focusable(true);
+                set_visible_if_changed(&w.import_button, false);
+                set_visible_if_changed(&w.card_row, true);
+
+                if let Some(letter) = header {
+                    let mut buf = [0u8; 4];
+                    w.header_label.set_text(letter.encode_utf8(&mut buf));
+                    set_visible_if_changed(&w.header_box, true);
+                } else {
+                    set_visible_if_changed(&w.header_box, false);
+                }
+
+                set_css_class(&w.header_box, "first", *first_in_list && header.is_some());
+                set_css_class(&w.card_row, "first", *first_in_list && header.is_none());
+                set_css_class(&w.card_row, "last", *last_in_list);
+
+                w.avatar.set_text(Some(name));
+                w.title.set_text(name);
+                if let Some(sub) = subtitle {
+                    w.subtitle.set_text(sub);
+                    set_visible_if_changed(&w.subtitle, true);
+                } else {
+                    if !w.subtitle.text().is_empty() {
+                        w.subtitle.set_text("");
+                    }
+                    set_visible_if_changed(&w.subtitle, false);
+                }
+                set_visible_if_changed(&w.star, *starred);
+            }
+            ContactListItem::ImportFooter => {
+                list_item.set_activatable(false);
+                list_item.set_focusable(false);
+                set_visible_if_changed(&w.header_box, false);
+                set_visible_if_changed(&w.card_row, false);
+                set_visible_if_changed(&w.import_button, true);
+            }
+        }
+    });
+
+    let selection = gtk::NoSelection::new(Some(store.clone()));
+    gtk::ListView::builder()
+        .model(&selection)
+        .factory(&factory)
+        .single_click_activate(true)
+        .css_classes(["contacts-listview"])
+        .build()
+}
 
 /// A list page: a scrolled, clamped column.
 pub fn scrolled_column(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
@@ -78,16 +349,36 @@ impl Ui {
             .margin_top(8)
             .build();
         contacts.append(&search_clamp);
-        // The list, with "Import contacts…" under it.
-        let list_column = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        list_column.append(&self.contacts_list);
-        list_column.append(&self.contacts_list_import);
+        // The virtualized list sits directly inside ScrolledWindow so GTK4
+        // only materializes rows currently visible in the viewport.
+        let contacts_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&self.contacts_view)
+            .vexpand(true)
+            .build();
         self.contacts_stack
-            .add_named(&scrolled_column(&list_column), Some("list"));
+            .add_named(&contacts_scroll, Some("list"));
         self.contacts_stack
             .add_named(&self.contacts_empty, Some("empty"));
         self.contacts_stack.set_vexpand(true);
         contacts.append(&self.contacts_stack);
+        let ui = self.clone();
+        self.contacts_view.connect_activate(move |_, pos| {
+            let Some(obj) = ui
+                .contacts_store
+                .item(pos)
+                .and_then(|o| o.downcast::<glib::BoxedAnyObject>().ok())
+            else {
+                return;
+            };
+            let uid = match &*obj.borrow::<ContactListItem>() {
+                ContactListItem::Contact { uid, .. } => Some(uid.clone()),
+                ContactListItem::ImportFooter => None,
+            };
+            if let Some(uid) = uid {
+                ui.show_contact(&uid);
+            }
+        });
         self.views.add_titled_with_icon(
             &contacts,
             Some("contacts"),
@@ -439,64 +730,20 @@ impl Ui {
     }
 
     pub fn refresh_contacts(self: &Rc<Self>) {
-        clear_list(&self.contacts_list);
         let q = self.contacts_search.text().to_string();
-        let book = self.book.borrow();
-        let found = book.search(&q);
-        let mut uids = Vec::new();
-        let mut last_letter: Option<char> = None;
-        for c in &found {
-            let name = c.display_name();
-            let letter = name
-                .chars()
-                .next()
-                .map(|ch| ch.to_uppercase().next().unwrap_or(ch))
-                .unwrap_or('#');
-            let row = adw::ActionRow::builder()
-                .title(glib::markup_escape_text(&name).as_str())
-                .activatable(true)
-                .build();
-            if q.is_empty() && last_letter != Some(letter) {
-                last_letter = Some(letter);
-                row.set_widget_name(&format!("letter-{letter}"));
-            }
-            if let Some(p) = c.phones.first() {
-                row.set_subtitle(&number::display(&p.number, &self.region));
-            }
-            row.add_prefix(&avatar(Some(&name), 40));
-            if c.starred() {
-                row.add_suffix(&gtk::Image::from_icon_name("starred-symbolic"));
-            }
-            let ui = self.clone();
-            let uid = c.uid.clone();
-            row.connect_activated(move |_| ui.show_contact(&uid));
-            uids.push(c.uid.clone());
-            self.contacts_list.append(&row);
-        }
-        // Letter headers between groups when not searching.
-        if q.is_empty() {
-            self.contacts_list.set_header_func(|row, _before| {
-                let n = row.widget_name();
-                match n.strip_prefix("letter-") {
-                    Some(l) => row.set_header(Some(
-                        &gtk::Label::builder()
-                            .label(l)
-                            .xalign(0.0)
-                            .margin_start(12)
-                            .margin_top(6)
-                            .margin_bottom(6)
-                            .css_classes(["heading", "dim-label"])
-                            .build(),
-                    )),
-                    None => row.set_header(None::<&gtk::Widget>),
-                }
-            });
-        } else {
-            self.contacts_list.unset_header_func();
-        }
+        let (items, uids) = {
+            let book = self.book.borrow();
+            let found = book.search(&q);
+            build_contact_items(&found, &q, &self.region)
+        };
+        let empty = uids.is_empty();
+        let objects: Vec<glib::BoxedAnyObject> =
+            items.into_iter().map(glib::BoxedAnyObject::new).collect();
+        self.contacts_store
+            .splice(0, self.contacts_store.n_items(), &objects);
         self.contacts_stack
-            .set_visible_child_name(if found.is_empty() { "empty" } else { "list" });
-        if found.is_empty() && !q.is_empty() {
+            .set_visible_child_name(if empty { "empty" } else { "list" });
+        if empty && !q.is_empty() {
             self.contacts_empty.set_title("No matches");
             self.contacts_empty.set_description(None);
             self.contacts_empty_import.set_visible(false);
@@ -506,7 +753,101 @@ impl Ui {
                 .set_description(Some(crate::app::NO_CONTACTS_HINT));
             self.contacts_empty_import.set_visible(true);
         }
-        self.contacts_list_import.set_visible(q.is_empty());
         *self.contact_uids.borrow_mut() = uids;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use omatel_contacts::{Contact, Phone, PhoneKind};
+
+    use super::{build_contact_items, ContactListItem};
+
+    fn make_contact(uid: &str, name: &str, phone: Option<&str>, starred: bool) -> Contact {
+        let mut c = Contact::new(name);
+        c.uid = uid.to_string();
+        if let Some(p) = phone {
+            c.phones.push(Phone {
+                number: p.to_string(),
+                kind: PhoneKind::Mobile,
+                label: String::new(),
+            });
+        }
+        c.set_starred(starred);
+        c
+    }
+
+    #[test]
+    fn groups_letters_and_appends_import_footer_when_not_searching() {
+        let c1 = make_contact("u1", "alice", Some("+12025550101"), true);
+        let c2 = make_contact("u2", "Aaron", None, false);
+        let c3 = make_contact("u3", "Bob", Some("+12025550102"), false);
+        let refs = [&c1, &c2, &c3];
+
+        let (items, uids) = build_contact_items(&refs, "", "US");
+        assert_eq!(uids, vec!["u1", "u2", "u3"]);
+        assert_eq!(items.len(), 4);
+
+        assert!(matches!(
+            &items[0],
+            ContactListItem::Contact {
+                uid,
+                header: Some('A'),
+                first_in_list: true,
+                last_in_list: false,
+                starred: true,
+                subtitle: Some(_),
+                ..
+            } if uid == "u1"
+        ));
+        assert!(matches!(
+            &items[1],
+            ContactListItem::Contact {
+                uid,
+                header: None,
+                first_in_list: false,
+                last_in_list: false,
+                starred: false,
+                subtitle: None,
+                ..
+            } if uid == "u2"
+        ));
+        assert!(matches!(
+            &items[2],
+            ContactListItem::Contact {
+                uid,
+                header: Some('B'),
+                first_in_list: false,
+                last_in_list: true,
+                ..
+            } if uid == "u3"
+        ));
+        assert_eq!(items[3], ContactListItem::ImportFooter);
+    }
+
+    #[test]
+    fn omits_headers_and_import_footer_when_searching() {
+        let c1 = make_contact("u1", "Alice", Some("+12025550101"), false);
+        let refs = [&c1];
+
+        let (items, uids) = build_contact_items(&refs, "ali", "US");
+        assert_eq!(uids, vec!["u1"]);
+        assert_eq!(items.len(), 1);
+        assert!(matches!(
+            &items[0],
+            ContactListItem::Contact {
+                header: None,
+                first_in_list: true,
+                last_in_list: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn empty_contacts_produces_no_footer() {
+        let (items, uids) = build_contact_items(&[], "", "US");
+        assert!(items.is_empty());
+        assert!(uids.is_empty());
     }
 }

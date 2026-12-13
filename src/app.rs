@@ -48,6 +48,42 @@ const EXTRA_CSS: &str = "
 .route-note { font-size: 12px; opacity: 0.7; }
 .call-button, .hangup-button { padding: 0; min-width: 76px; min-height: 76px; }
 .incall-toggle { padding: 0; }
+listview.contacts-listview { background: transparent; padding: 12px 0; }
+listview.contacts-listview > row { padding: 0; background: transparent; }
+listview.contacts-listview > row:hover,
+listview.contacts-listview > row:active,
+listview.contacts-listview > row:focus { background: transparent; }
+.contact-header-row {
+  background-color: var(--card-bg-color);
+  color: var(--card-fg-color);
+  border-bottom: 1px solid alpha(currentColor, 0.08);
+}
+.contact-header-row.first {
+  border-top-left-radius: 12px;
+  border-top-right-radius: 12px;
+}
+.contact-card-row {
+  background-color: var(--card-bg-color);
+  color: var(--card-fg-color);
+  padding: 8px 12px;
+  min-height: 54px;
+  border-bottom: 1px solid alpha(currentColor, 0.08);
+}
+.contact-card-row.first {
+  border-top-left-radius: 12px;
+  border-top-right-radius: 12px;
+}
+.contact-card-row.last {
+  border-bottom-left-radius: 12px;
+  border-bottom-right-radius: 12px;
+  border-bottom: none;
+}
+listview.contacts-listview > row:hover .contact-card-row {
+  background-color: color-mix(in srgb, var(--card-bg-color) 93%, currentColor);
+}
+listview.contacts-listview > row:active .contact-card-row {
+  background-color: color-mix(in srgb, var(--card-bg-color) 86%, currentColor);
+}
 /* After touch, no hover or press look on the tabs that aren't selected:
    GTK leaves :hover on the widget under the last touch point, or under a
    pointer that never moved once the layout shifts, and on the tab bar it
@@ -152,13 +188,12 @@ pub struct Ui {
     // Other tabs
     pub favorites: gtk::Box,
     pub recents: gtk::Box,
-    pub contacts_list: gtk::ListBox,
+    pub contacts_store: gio::ListStore,
+    pub contacts_view: gtk::ListView,
     pub contacts_search: gtk::SearchEntry,
     pub contacts_empty: adw::StatusPage,
     /// "Import contacts…" on the empty Contacts tab.
     pub contacts_empty_import: gtk::Button,
-    /// "Import contacts…" under the contacts list.
-    pub contacts_list_import: gtk::Button,
     pub contacts_stack: gtk::Stack,
     pub call: CallPage,
     pub incoming: IncomingPage,
@@ -244,10 +279,8 @@ impl Ui {
             .halign(gtk::Align::Center)
             .build();
 
-        let contacts_list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .css_classes(["boxed-list"])
-            .build();
+        let contacts_store = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let contacts_view = crate::views::build_contacts_list_view(&contacts_store);
         let contacts_search = gtk::SearchEntry::builder()
             .placeholder_text("Search contacts")
             .build();
@@ -262,13 +295,6 @@ impl Ui {
             .title("No contacts yet")
             .description(NO_CONTACTS_HINT)
             .child(&contacts_empty_import)
-            .build();
-        let contacts_list_import = gtk::Button::builder()
-            .label("Import contacts…")
-            .css_classes(["pill"])
-            .halign(gtk::Align::Center)
-            .margin_top(18)
-            .action_name("app.import-vcf")
             .build();
 
         let ui = Rc::new(Ui {
@@ -287,11 +313,11 @@ impl Ui {
             call_button,
             favorites: gtk::Box::new(gtk::Orientation::Vertical, 18),
             recents: gtk::Box::new(gtk::Orientation::Vertical, 0),
-            contacts_list,
+            contacts_store,
+            contacts_view,
             contacts_search,
             contacts_empty,
             contacts_empty_import,
-            contacts_list_import,
             contacts_stack: gtk::Stack::new(),
             call: build_call_page(),
             incoming: build_incoming_page(),
