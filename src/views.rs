@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The four tabs: Favorites, Recents, Contacts and Keypad.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gtk::{gio, glib};
+use gtk::subclass::prelude::*;
+use gtk::{gdk, gio, glib, graphene, gsk, pango};
 use gtk4 as gtk;
 use libadwaita as adw;
 use omatel_contacts::{number, Contact};
@@ -14,23 +15,173 @@ use omatel_contacts::{number, Contact};
 use crate::app::{build_dialpad, Ui};
 use crate::util;
 
+const AVATAR_SIZE: i32 = 40;
 const AVATAR_COLOR_COUNT: usize = 14;
-const AVATAR_COLOR_CLASSES: [&str; AVATAR_COLOR_COUNT] = [
-    "avatar-c0",
-    "avatar-c1",
-    "avatar-c2",
-    "avatar-c3",
-    "avatar-c4",
-    "avatar-c5",
-    "avatar-c6",
-    "avatar-c7",
-    "avatar-c8",
-    "avatar-c9",
-    "avatar-c10",
-    "avatar-c11",
-    "avatar-c12",
-    "avatar-c13",
+const AVATAR_PALETTE: [(f32, f32, f32); AVATAR_COLOR_COUNT] = [
+    (
+        0x35 as f32 / 255.0,
+        0x84 as f32 / 255.0,
+        0xe4 as f32 / 255.0,
+    ),
+    (
+        0x2e as f32 / 255.0,
+        0xc2 as f32 / 255.0,
+        0x7e as f32 / 255.0,
+    ),
+    (
+        0xe5 as f32 / 255.0,
+        0xa5 as f32 / 255.0,
+        0x0a as f32 / 255.0,
+    ),
+    (
+        0xff as f32 / 255.0,
+        0x78 as f32 / 255.0,
+        0x00 as f32 / 255.0,
+    ),
+    (
+        0xe0 as f32 / 255.0,
+        0x1b as f32 / 255.0,
+        0x24 as f32 / 255.0,
+    ),
+    (
+        0x91 as f32 / 255.0,
+        0x41 as f32 / 255.0,
+        0xac as f32 / 255.0,
+    ),
+    (
+        0x63 as f32 / 255.0,
+        0x45 as f32 / 255.0,
+        0x2c as f32 / 255.0,
+    ),
+    (
+        0x1c as f32 / 255.0,
+        0x71 as f32 / 255.0,
+        0xd8 as f32 / 255.0,
+    ),
+    (
+        0x26 as f32 / 255.0,
+        0xa2 as f32 / 255.0,
+        0x69 as f32 / 255.0,
+    ),
+    (
+        0xc6 as f32 / 255.0,
+        0x46 as f32 / 255.0,
+        0x00 as f32 / 255.0,
+    ),
+    (
+        0xa5 as f32 / 255.0,
+        0x1d as f32 / 255.0,
+        0x2d as f32 / 255.0,
+    ),
+    (
+        0x81 as f32 / 255.0,
+        0x3d as f32 / 255.0,
+        0x9c as f32 / 255.0,
+    ),
+    (
+        0x86 as f32 / 255.0,
+        0x5e as f32 / 255.0,
+        0x3c as f32 / 255.0,
+    ),
+    (
+        0x21 as f32 / 255.0,
+        0x90 as f32 / 255.0,
+        0xa4 as f32 / 255.0,
+    ),
 ];
+
+mod avatar_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct InitialsAvatar {
+        pub initials: RefCell<String>,
+        pub color_idx: Cell<u8>,
+        pub layout: RefCell<Option<pango::Layout>>,
+        pub text_size: Cell<(i32, i32)>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for InitialsAvatar {
+        const NAME: &'static str = "OmaphoneInitialsAvatar";
+        type Type = super::InitialsAvatar;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for InitialsAvatar {}
+
+    impl WidgetImpl for InitialsAvatar {
+        fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            (AVATAR_SIZE, AVATAR_SIZE, -1, -1)
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let size = AVATAR_SIZE as f32;
+            let bounds = graphene::Rect::new(0.0, 0.0, size, size);
+            let rounded = gsk::RoundedRect::from_rect(bounds, size * 0.5);
+            let (r, g, b) = AVATAR_PALETTE[usize::from(self.color_idx.get()) % AVATAR_COLOR_COUNT];
+            snapshot.push_rounded_clip(&rounded);
+            snapshot.append_color(&gdk::RGBA::new(r, g, b, 1.0), &bounds);
+            snapshot.pop();
+
+            let mut slot = self.layout.borrow_mut();
+            let layout = slot.get_or_insert_with(|| {
+                let l = self
+                    .obj()
+                    .create_pango_layout(Some(&self.initials.borrow()));
+                let mut desc = pango::FontDescription::new();
+                desc.set_weight(pango::Weight::Bold);
+                desc.set_absolute_size(15.0 * f64::from(pango::SCALE));
+                l.set_font_description(Some(&desc));
+                self.text_size.set(l.pixel_size());
+                l
+            });
+            let (tw, th) = self.text_size.get();
+            let x = (size - tw as f32) * 0.5;
+            let y = (size - th as f32) * 0.5;
+            snapshot.save();
+            snapshot.translate(&graphene::Point::new(x, y));
+            snapshot.append_layout(layout, &gdk::RGBA::WHITE);
+            snapshot.restore();
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct InitialsAvatar(ObjectSubclass<avatar_imp::InitialsAvatar>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl InitialsAvatar {
+    pub fn new() -> Self {
+        let obj: Self = glib::Object::new();
+        obj.set_valign(gtk::Align::Center);
+        obj.set_halign(gtk::Align::Center);
+        obj.set_can_target(false);
+        obj
+    }
+
+    pub fn set_initials_and_color(&self, initials: &str, color_idx: u8) {
+        let imp = self.imp();
+        let mut dirty = false;
+        if *imp.initials.borrow() != initials {
+            *imp.initials.borrow_mut() = initials.to_owned();
+            if let Some(layout) = imp.layout.borrow().as_ref() {
+                layout.set_text(initials);
+                imp.text_size.set(layout.pixel_size());
+            }
+            dirty = true;
+        }
+        if imp.color_idx.get() != color_idx {
+            imp.color_idx.set(color_idx);
+            dirty = true;
+        }
+        if dirty {
+            self.queue_draw();
+        }
+    }
+}
 
 /// Compute 1-2 uppercase initials matching AdwAvatar's display style without
 /// invoking Pango or GTK CSS re-matching on every recycled list row.
@@ -148,7 +299,7 @@ struct ContactRowWidgets {
     header_box: gtk::Box,
     header_label: gtk::Label,
     card_row: gtk::Box,
-    avatar: gtk::Label,
+    avatar: InitialsAvatar,
     title: gtk::Label,
     subtitle: gtk::Label,
     star: gtk::Image,
@@ -160,7 +311,7 @@ impl ContactRowWidgets {
         let header_box = root.first_child()?.downcast::<gtk::Box>().ok()?;
         let header_label = header_box.first_child()?.downcast::<gtk::Label>().ok()?;
         let card_row = header_box.next_sibling()?.downcast::<gtk::Box>().ok()?;
-        let avatar = card_row.first_child()?.downcast::<gtk::Label>().ok()?;
+        let avatar = card_row.first_child()?.downcast::<InitialsAvatar>().ok()?;
         let text_box = avatar.next_sibling()?.downcast::<gtk::Box>().ok()?;
         let title = text_box.first_child()?.downcast::<gtk::Label>().ok()?;
         let subtitle = title.next_sibling()?.downcast::<gtk::Label>().ok()?;
@@ -212,19 +363,6 @@ fn set_css_class(widget: &impl IsA<gtk::Widget>, class: &str, active: bool) {
     }
 }
 
-fn set_avatar_color(avatar: &gtk::Label, color_idx: u8) {
-    let want = AVATAR_COLOR_CLASSES[usize::from(color_idx) % AVATAR_COLOR_COUNT];
-    if avatar.has_css_class(want) {
-        return;
-    }
-    for cls in AVATAR_COLOR_CLASSES {
-        if cls != want && avatar.has_css_class(cls) {
-            avatar.remove_css_class(cls);
-        }
-    }
-    avatar.add_css_class(want);
-}
-
 fn set_visible_if_changed(widget: &impl IsA<gtk::Widget>, visible: bool) {
     if widget.is_visible() != visible {
         widget.set_visible(visible);
@@ -258,22 +396,17 @@ pub fn build_contacts_list_view(store: &gio::ListStore) -> gtk::ListView {
             .build();
         header_box.append(&header_label);
 
-        let avatar_w = gtk::Label::builder()
-            .valign(gtk::Align::Center)
-            .halign(gtk::Align::Center)
-            .width_request(40)
-            .height_request(40)
-            .can_target(false)
-            .css_classes(["contact-avatar", "avatar-c0"])
-            .build();
+        let avatar_w = InitialsAvatar::new();
         let title = gtk::Label::builder()
             .xalign(0.0)
+            .single_line_mode(true)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .can_target(false)
             .css_classes(["title"])
             .build();
         let subtitle = gtk::Label::builder()
             .xalign(0.0)
+            .single_line_mode(true)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .can_target(false)
             .css_classes(["subtitle", "dim-label", "caption"])
@@ -373,8 +506,7 @@ pub fn build_contacts_list_view(store: &gio::ListStore) -> gtk::ListView {
                 set_css_class(&w.card_row, "first", *first_in_list && header.is_none());
                 set_css_class(&w.card_row, "last", *last_in_list);
 
-                w.avatar.set_text(initials);
-                set_avatar_color(&w.avatar, *color_idx);
+                w.avatar.set_initials_and_color(initials, *color_idx);
                 w.title.set_text(name);
                 if let Some(sub) = subtitle {
                     w.subtitle.set_text(sub);
@@ -425,12 +557,14 @@ fn wire_recents_list_view(ui: &Rc<Ui>) {
             .build();
         let title = gtk::Label::builder()
             .xalign(0.0)
+            .single_line_mode(true)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .can_target(false)
             .css_classes(["title"])
             .build();
         let subtitle = gtk::Label::builder()
             .xalign(0.0)
+            .single_line_mode(true)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .can_target(false)
             .css_classes(["subtitle", "dim-label", "caption"])

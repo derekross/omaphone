@@ -75,31 +75,6 @@ listview.contacts-listview > row { padding: 0; background: transparent; border-r
   border-bottom-right-radius: 12px;
   border-bottom: none;
 }
-.contact-avatar {
-  min-width: 40px;
-  min-height: 40px;
-  border-radius: 9999px;
-  font-weight: 700;
-  font-size: 15px;
-  color: #ffffff;
-}
-.avatar-c0  { background-color: #3584e4; }
-.avatar-c1  { background-color: #2ec27e; }
-.avatar-c2  { background-color: #e5a50a; }
-.avatar-c3  { background-color: #ff7800; }
-.avatar-c4  { background-color: #e01b24; }
-.avatar-c5  { background-color: #9141ac; }
-.avatar-c6  { background-color: #63452c; }
-.avatar-c7  { background-color: #1c71d8; }
-.avatar-c8  { background-color: #26a269; }
-.avatar-c9  { background-color: #c64600; }
-.avatar-c10 { background-color: #a51d2d; }
-.avatar-c11 { background-color: #813d9c; }
-.avatar-c12 { background-color: #865e3c; }
-.avatar-c13 { background-color: #2190a4; }
-.contact-card-row:active {
-  background-color: color-mix(in srgb, var(--card-bg-color) 86%, currentColor);
-}
 /* After touch, no hover or press look on the tabs that aren't selected:
    GTK leaves :hover on the widget under the last touch point, or under a
    pointer that never moved once the layout shifts, and on the tab bar it
@@ -494,6 +469,11 @@ impl Ui {
         let tab = self.views.visible_child_name().unwrap_or_default();
         let contacts = tab == "contacts";
         self.header_add.set_visible(contacts);
+        if contacts {
+            // Focus the list view rather than the search entry so switching to
+            // Contacts does not immediately pop up the on-screen keyboard.
+            self.contacts_view.grab_focus();
+        }
         if tab == "recents" {
             if let Some(log) = &self.log {
                 let _ = log.mark_all_seen();
@@ -568,6 +548,9 @@ impl Ui {
             });
         }
         self.window.present();
+        if cli.contacts {
+            self.contacts_view.grab_focus();
+        }
         if let Some(text) = cli.script {
             if let Ok(steps) = script::parse(&text) {
                 glib::spawn_future_local(self.clone().run_script(steps));
